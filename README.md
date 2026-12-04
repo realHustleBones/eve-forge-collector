@@ -41,7 +41,10 @@ can resume.
    against real growth rather than a guess: `GET /status` reports a `disk` block
    with measured MB/day per dataset, the volume's true size from `statfs`, and
    `daysUntilFull`. Read it after a few closed days and resize from there —
-   Railway grows a volume live but will not shrink one.
+   Railway grows a volume live but will not shrink one. **On the Hobby plan a
+   volume tops out at 5 GB** and cannot be grown past that without moving to
+   Pro; depth alone runs ~42 MB/day, which fills 5 GB in about four months. See
+   [Keeping the volume under 5 GB](#keeping-the-volume-under-5-gb).
 3. Set `ESI_UA` to a contact string. Optionally `INTERVAL_SEC` (fallback only —
    see below), `TICK_PAD_SEC` (default 5) and `RETAIN_DAYS` (unset = forever;
    set a positive number to roll depth off after that many days).
@@ -284,13 +287,45 @@ the worker has since gzipped is re-fetched in its new form with the stale plain
 `.csv` removed (the reader prefers `.csv`, so leaving one behind would shadow the
 fresher `.gz` for good).
 
+## Keeping the volume under 5 GB
+
+Depth is ~93% of what the volume holds (measured 2026-12-04: 3.49 of 3.75 GB,
+42 MB/day against ~3 MB/day for fills and top of book together). Top of book
+is already copied to git by the Action; depth and fills were not copied anywhere.
+
+So the long-term archive lives on a PC, and the volume keeps a rolling window:
+
+```bash
+COLLECTOR_URL=https://<app>.up.railway.app OUT_DIR="G:/My Drive/EVE/forge-archive" npm run pull
+```
+
+In production that runs daily at 7:30 PM local from a Windows scheduled task
+("EVE Forge Archive Pull") into Google Drive for desktop. If Drive is not
+mounted at run time, the run says so and stops; the next one catches up. The
+headless launcher does not pass the exit code to Task Scheduler, so watch
+`last-pull.json` instead, which the MCP's `tape_status` reports as `archive`
+(with a warning once no pull has completed for two days).
+
+`pull` copies every **closed** day of depth, fills and top of book that is not
+already there, in the worker's own `.gz` form and the volume's own layout, so
+`makeReader({ root: OUT_DIR })` serves the PC copy exactly as the worker serves
+its volume. Each download is gunzipped end to end before it is kept (the
+worker streams `/raw` with no Content-Length, so gzip's CRC is the truncation
+check), and the run exits 1 if any closed day on the worker is still missing
+locally. Status lands in `OUT_DIR/last-pull.json`, a running log in `pull.log`.
+
+Run it daily, and only **then** set `RETAIN_DAYS` on the worker. Pruning does
+not ask whether the PC has a copy: a day that rolls off before `pull` reaches
+it is gone. The window is the longest the PC can go without running `pull`.
+Fills and top of book are never pruned, so they stay readable from the worker.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-167 checks across seven suites, all against a fake in-process ESI — no network.
+183 checks across eight suites, all against a fake in-process ESI — no network.
 Pagination via `x-pages`, best-bid/ask reduction, the Jita filter, ladder merging
 and the level cap, delta encoding, retention and gzip, and the full fill-inference
 table including a reconstruction of a real 868-unit sweep.

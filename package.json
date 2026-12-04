@@ -11,8 +11,9 @@
     "tape": "node tape.mjs",
     "universe": "node universe.mjs",
     "series": "node tools/series.mjs",
-    "test": "node tools/test-collect.mjs && node tools/test-depth.mjs && node tools/test-tape.mjs && node tools/test-gen.mjs && node tools/test-read.mjs && node tools/test-worker.mjs && node tools/test-archive.mjs",
-    "archive": "node tools/archive-tob.mjs"
+    "test": "node tools/test-collect.mjs && node tools/test-depth.mjs && node tools/test-tape.mjs && node tools/test-gen.mjs && node tools/test-read.mjs && node tools/test-worker.mjs && node tools/test-archive.mjs && node tools/test-pull.mjs",
+    "archive": "node tools/archive-tob.mjs",
+    "pull": "node tools/pull-archive.mjs"
   },
   "engines": {
     "node": ">=20"
