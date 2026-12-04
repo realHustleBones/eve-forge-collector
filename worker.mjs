@@ -20,7 +20,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { snapshot, diff, planNext } from './tape.mjs';
+import { snapshot, diff, planNext, settle, fetchRefPrices, fetchHistoryRef } from './tape.mjs';
 import { makeReader } from './read.mjs';
 
 const ROOT = process.env.DATA_ROOT || process.env.RAILWAY_VOLUME_MOUNT_PATH || '/data';
@@ -45,6 +45,17 @@ const DEPTH = path.join(ROOT, 'depth');
 const TOB = path.join(ROOT, 'data');
 const STATE = path.join(ROOT, 'state', 'book.json.gz');
 const UNIVERSE = path.join(ROOT, 'universe.json');
+const REFS = path.join(ROOT, 'prices.json');
+// CCP recomputes /markets/prices/ about once a day; twice a day keeps it fresh
+// without asking for an unchanged answer every tick.
+const REFS_MAX_AGE = 12 * 3600_000, REFS_RETRY = 30 * 60_000;
+// Types CCP does not price fall back to their own region history: one request
+// per type, so only for types on the book, a few dozen per tick within a time
+// budget, each refreshed weekly. 0 turns the fallback off.
+const HREFS = path.join(ROOT, 'history-prices.json');
+const HREFS_MAX_AGE = 7 * 86400_000;
+const HREFS_PER_TICK = Number(process.env.HISTORY_REFS_PER_TICK ?? 40);
+const HREFS_BUDGET = 20_000, HREFS_RETRY_FAILED = 3600_000;
 
 const log = (...a) => console.log(`[${new Date().toISOString()}]`, ...a);
 const day = (iso) => iso.slice(0, 10);
@@ -55,12 +66,20 @@ let nextDelayMs = INTERVAL;    // what the scheduler will actually wait
 let universe = null;
 let ladderHash = new Map();
 let tobLast = new Map();
+let pending = [];              // last tick's vanished-order fills, settled next tick
+let refs = null, refsAt = 0, refsTriedAt = 0;   // reference prices for the reject test
+let hrefs = new Map();         // type -> [history price | null, fetched at], for types CCP does not price
+// What diff() sees: CCP's average first, the type's own history second.
+const refOf = { get: (t) => refs?.get(t) ?? hrefs.get(t)?.[0] ?? undefined };
 const stats = { started: new Date().toISOString(), ticks: 0, lastTick: null, lastError: null,
                 orders: 0, pages: 0, fillsLastTick: 0, unitsLastTick: 0, iskLastTick: 0, fillsToday: 0, today: null,
                 lastScan: null, skipped: 0, genLastModified: null, nextDelaySec: null,
                 exactLastTick: null, probableLastTick: null, topFillLastTick: null,
                 ambLastTick: null, frontLastTick: null, emptyLastTick: null,
-                cancelsLastTick: 0, repricesLastTick: 0, expiresLastTick: 0, replacesLastTick: 0 };
+                cancelsLastTick: 0, repricesLastTick: 0, expiresLastTick: 0, replacesLastTick: 0,
+                heldLastTick: 0, phantomLastTick: 0, phantomToday: 0, rejectedLastTick: 0,
+                crossesLastTick: 0, partialSkips: 0, refPrices: 0, refPricesAt: null,
+                historyRefs: 0, historyRefsDue: 0, historyRefsFetchedLastTick: 0 };
 
 // ---------------------------------------------------------------- ladders
 
@@ -106,14 +125,110 @@ const appendLines = (dir, d, lines) => {
   fs.appendFileSync(path.join(dir, `${d}.ndjson`), lines.join('\n') + '\n');
 };
 
-function saveState(ts, book, g) {
+// Fills land in the file for the day they happened, which for a held fill can
+// be yesterday. If that day was already zipped, fold the lines into the .gz:
+// a live .ndjson beside it would be zipped over it at the next maintain().
+function writeFills(pairs) {
+  const byDay = new Map();
+  for (const [t, line] of pairs) {
+    const dd = day(t);
+    if (!byDay.has(dd)) byDay.set(dd, []);
+    byDay.get(dd).push(line);
+  }
+  for (const [dd, lines] of byDay) {
+    const live = path.join(FILLS, `${dd}.ndjson`), gz = live + '.gz';
+    if (!fs.existsSync(live) && fs.existsSync(gz)) {
+      const text = zlib.gunzipSync(fs.readFileSync(gz)).toString('utf8') + lines.join('\n') + '\n';
+      fs.writeFileSync(gz + '.tmp', zlib.gzipSync(text, { level: 9 }));
+      fs.renameSync(gz + '.tmp', gz);
+    } else appendLines(FILLS, dd, lines);
+  }
+}
+
+function loadRefs() {
+  try {
+    const j = JSON.parse(fs.readFileSync(REFS, 'utf8'));
+    refs = new Map(j.prices); refsAt = j.at;
+    stats.refPrices = refs.size; stats.refPricesAt = new Date(refsAt).toISOString();
+  } catch { /* none yet: the first tick fetches them */ }
+}
+async function refreshRefs() {
+  const now = Date.now();
+  if (now - refsAt < REFS_MAX_AGE || now - refsTriedAt < REFS_RETRY) return;
+  refsTriedAt = now;
+  try {
+    const m = await fetchRefPrices();
+    if (!m.size) throw new Error('empty price list');
+    refs = m; refsAt = now;
+    stats.refPrices = m.size; stats.refPricesAt = new Date(now).toISOString();
+    fs.mkdirSync(path.dirname(REFS), { recursive: true });
+    fs.writeFileSync(REFS + '.tmp', JSON.stringify({ at: now, prices: [...m] }));
+    fs.renameSync(REFS + '.tmp', REFS);
+    log(`reference prices: ${m.size} types`);
+  } catch (e) {
+    // Without them the reject test is off, never the tape: keep the old list.
+    log(`reference prices unavailable (${e.message}); ${refs ? 'keeping the last list' : 'price check off until they load'}`);
+  }
+}
+
+const countHrefs = () => { let n = 0; for (const [p] of hrefs.values()) if (p) n++; return n; };
+function loadHistRefs() {
+  try {
+    const j = JSON.parse(fs.readFileSync(HREFS, 'utf8'));
+    hrefs = new Map(j.refs.map(([t, p, at]) => [t, [p, at]]));
+    stats.historyRefs = countHrefs();
+  } catch { /* none yet: filled in a few dozen types per tick */ }
+}
+// Needs CCP's list to know which types it leaves out, so it waits for that.
+async function refreshHistRefs(book) {
+  stats.historyRefsFetchedLastTick = 0;
+  if (!refs || !(HREFS_PER_TICK > 0)) return;
+  const now = Date.now(), deadline = now + HREFS_BUDGET;
+  const seen = new Set(), due = [];
+  for (const o of book.values()) {
+    if (seen.has(o.t)) continue;
+    seen.add(o.t);
+    if (refs.has(o.t)) continue;
+    const h = hrefs.get(o.t);
+    if (!h || now - h[1] > HREFS_MAX_AGE) due.push(o.t);
+  }
+  stats.historyRefsDue = due.length;
+  if (!due.length) return;
+  const todo = due.slice(0, HREFS_PER_TICK);
+  let got = 0, failed = 0, lastErr = '';
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (todo.length && Date.now() < deadline) {
+      const t = todo.shift();
+      try { hrefs.set(t, [await fetchHistoryRef(t), Date.now()]); got++; } catch (e) {
+        // Keep any price it had and try again in an hour, so one bad type
+        // does not take a slot at the head of the queue every tick.
+        failed++; lastErr = e.message;
+        hrefs.set(t, [hrefs.get(t)?.[0] ?? null, Date.now() - HREFS_MAX_AGE + HREFS_RETRY_FAILED]);
+      }
+    }
+  }));
+  stats.historyRefsFetchedLastTick = got;
+  stats.historyRefsDue = due.length - got;
+  stats.historyRefs = countHrefs();
+  if (failed) log(`history prices: ${got} fetched, ${failed} failed (${lastErr}), ${stats.historyRefsDue} still due`);
+  if (!got) return;
+  try {
+    fs.mkdirSync(path.dirname(HREFS), { recursive: true });
+    fs.writeFileSync(HREFS + '.tmp', JSON.stringify({ refs: [...hrefs].map(([t, [p, at]]) => [t, p, at]) }));
+    fs.renameSync(HREFS + '.tmp', HREFS);
+  } catch (e) { log('history-prices.json not saved:', e.message); }
+}
+
+function saveState(ts, book, g, held = []) {
   fs.mkdirSync(path.dirname(STATE), { recursive: true });
   const o = [...book].map(([id, x]) => [id, x.t, x.p, x.v, x.b ? 1 : 0, x.e]);
+  // Fills held for confirmation ride along too, or a restart would drop them.
+  const pend = held.map((f) => [f.id, f.i, f.p, f.q, f.s, f.r, f.t]);
   const tmp = STATE + '.tmp';
   // `gen` rides along with the book so a restart can ask "is this still the
   // generation I already have?" in ONE request instead of re-reading 410 pages
   // to rediscover a book it just loaded off the volume.
-  fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify({ ts, gen: g || null, o }), { level: 6 }));
+  fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify({ ts, gen: g || null, o, pend }), { level: 6 }));
   fs.renameSync(tmp, STATE);   // atomic: a crash mid-write can't corrupt the state
 }
 function loadState() {
@@ -124,6 +239,7 @@ function loadState() {
       ts: j.ts,
       gen: j.gen || null,   // absent in state files written before this existed
       book: new Map(j.o.map((r) => [r[0], { t: r[1], p: r[2], v: r[3], b: !!r[4], e: r[5] }])),
+      pending: (j.pend || []).map((r) => ({ k: 'fill', id: r[0], i: r[1], p: r[2], q: r[3], s: r[4], c: 'probable', r: r[5], t: r[6] })),
     };
   } catch (e) { log('state unreadable, cold starting:', e.message); return null; }
 }
@@ -250,8 +366,9 @@ async function tick() {
   const t0 = Date.now();
   const iso = new Date().toISOString();
   const d = day(iso);
-  if (stats.today !== d) { stats.today = d; stats.fillsToday = 0; loadUniverse(); }
+  if (stats.today !== d) { stats.today = d; stats.fillsToday = 0; stats.phantomToday = 0; loadUniverse(); }
 
+  await refreshRefs();
   const snap = await snapshot(gen);
   gen = snap.gen;
   nextDelayMs = planNext(gen, { interval: INTERVAL, pad: PAD, min: MIN_DELAY });
@@ -269,16 +386,43 @@ async function tick() {
     return;
   }
 
+  // A book with holes: every order on a missing page would look like it
+  // vanished. Write nothing (tape, ladders or top of book) and keep the last
+  // complete book as prev, so the next complete scan diffs against it and no
+  // trade is lost. Forget the generation so that scan reads every page.
+  if (snap.partial) {
+    gen = null;
+    stats.partialSkips++;
+    stats.lastError = `${iso} partial book (${snap.failed}/${snap.pages} pages failed), tick skipped`;
+    log(`PARTIAL BOOK ${snap.failed}/${snap.pages} pages failed \u00b7 skipped; the next complete book diffs against ${prev ? prev.ts : 'nothing'}`);
+    return;
+  }
+
   const { book, pages } = snap;
   stats.orders = book.size; stats.pages = pages;
 
   // --- tape
-  let fills = [], ev = [];
+  const line = (f, t) => JSON.stringify({ t, i: f.i, p: f.p, q: f.q, s: f.s, c: f.c, ...(f.r ? { r: f.r } : {}) });
+  // Last tick's vanished-order fills, settled against this complete book: any
+  // whose order is back never left. Written with the time they were seen.
+  const { confirmed, phantom } = settle(pending, book);
+  pending = [];
+  writeFills(confirmed.map((f) => [f.t, line(f, f.t)]));
+  let fills = [...confirmed], ev = [];
   if (prev) {
-    ev = diff(prev.book, book, Date.parse(iso));
-    fills = ev.filter((e) => e.k === 'fill');
-    appendLines(FILLS, d, fills.map((f) =>
-      JSON.stringify({ t: iso, i: f.i, p: f.p, q: f.q, s: f.s, c: f.c, ...(f.r ? { r: f.r } : {}) })));
+    ev = diff(prev.book, book, Date.parse(iso), { ref: refOf });
+    const found = ev.filter((e) => e.k === 'fill');
+    // exact and amb are orders that SURVIVED with less volume: nothing to
+    // confirm, so they go straight out. front and empty wait a tick.
+    const sure = (f) => f.c === 'exact' || f.r === 'amb';
+    const straight = found.filter(sure);
+    writeFills(straight.map((f) => [iso, line(f, iso)]));
+    fills.push(...straight);
+    pending = found.filter((f) => !sure(f)).map((f) => ({ ...f, t: iso }));
+  }
+  if (phantom.length) {
+    const k = phantom.reduce((s, f) => s + f.p * f.q, 0);
+    log(`PHANTOM ${phantom.length} held fills (${(k / 1e9).toFixed(2)}B ISK) dropped: their orders are back, so the last book was incomplete`);
   }
 
   // --- depth (only what moved)
@@ -309,7 +453,7 @@ async function tick() {
   }
 
   prev = { ts: iso, book };
-  saveState(iso, book, gen);
+  saveState(iso, book, gen, pending);
   const { zipped, pruned } = maintain(d);
   stats.disk = diskReport(d);
 
@@ -348,17 +492,23 @@ async function tick() {
   stats.ambLastTick = amb; stats.frontLastTick = frt; stats.emptyLastTick = emp;
   stats.cancelsLastTick = cnt('cancel'); stats.repricesLastTick = cnt('reprice'); stats.expiresLastTick = cnt('expire');
   stats.replacesLastTick = cnt('replace');
+  stats.heldLastTick = pending.length; stats.phantomLastTick = phantom.length; stats.phantomToday += phantom.length;
+  stats.rejectedLastTick = cnt('reject'); stats.crossesLastTick = cnt('cross');
   stats.topFillLastTick = top ? { i: top.i, p: top.p, q: top.q, s: top.s, c: top.c, isk: top.p * top.q } : null;
   stats.fillsToday += all.n;
 
   log(`${pages}p ${book.size} orders · fills ${all.n} (${all.q.toLocaleString()}u, ${B(all.k)})` +
       ` [exact ${ex.n} ${B(ex.k)} · amb ${amb.n} ${B(amb.k)} · front ${frt.n} ${B(frt.k)} · empty ${emp.n} ${B(emp.k)}]` +
       ` · cx ${cnt('cancel')} rp ${cnt('reprice')} rr ${cnt('replace')} xp ${cnt('expire')}` +
+      ` · held ${pending.length} phantom ${phantom.length} reject ${cnt('reject')} cross ${cnt('cross')}` +
       (top ? ` · top ${top.i} ${top.q.toLocaleString()}@${top.p.toLocaleString()}=${B(top.p * top.q)}${top.c === 'exact' ? '' : '?'}` : '') +
       ` · depth ${drows.length} · tob ${trows.length}` +
       (zipped ? ` · gz ${zipped}` : '') + (pruned ? ` · pruned ${pruned}` : '') +
       ` · rss ${(process.memoryUsage().rss / 1e6).toFixed(0)}MB · ${((Date.now() - t0) / 1000).toFixed(1)}s` +
       ` · next ${(nextDelayMs / 1000).toFixed(0)}s`);
+
+  // Last, so nothing above waits on it: this tick's data is already written.
+  await refreshHistRefs(book);
 }
 
 // ------------------------------------------------------------------- main
@@ -459,8 +609,11 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 }
 
 loadUniverse();
+loadRefs();
+loadHistRefs();
 prev = loadState();
 if (prev) {
+  pending = prev.pending;      // fills held for confirmation when it stopped
   gen = prev.gen;              // lets the first scan be a 1-page probe
   seedDeltaCaches(prev.book);  // stops the first tick restating every ladder
 }

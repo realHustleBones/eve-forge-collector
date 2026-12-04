@@ -1,7 +1,7 @@
 // Unit tests for the fill-inference differ. Pure function, no network.
 //   node tools/test-tape.mjs
 
-import { diff, touches } from '../tape.mjs';
+import { diff, touches, settle, historyRef } from '../tape.mjs';
 
 let fail = 0;
 const check = (name, got, want) => {
@@ -240,6 +240,97 @@ const only = (ev, k) => ev.filter((e) => e.k === k);
   const ev = diff(prev, now, NOW);
   check('an expired order is an expire even if an identical one appears',
     [only(ev, 'expire').length, only(ev, 'replace').length], [1, 0]);
+}
+
+// ---- price sanity: a vanished order far from the item's normal price
+// Seen: 5,400,000 Standup Gram I bid at 0.01 ISK, pulled, booked as 5.4M units.
+const REF = new Map([[47036, 8_700_000], [15614, 160_000], [3532, 1_000_000_000]]);
+{
+  const prev = mk([[1, 47036, 0.01, 5_400_000, true]]);
+  const now  = mk([]);
+  check('a pulled penny bid is rejected, not filled',
+    diff(prev, now, NOW, { ref: REF }),
+    [{ k: 'reject', why: 'price', i: 47036, p: 0.01, q: 5_400_000, s: 'b', r: 'empty', ref: 8_700_000 }]);
+  check('...but with no reference prices it is still a fill, as before',
+    only(diff(prev, now, NOW), 'fill').map((f) => [f.q, f.c, f.r]), [[5_400_000, 'probable', 'empty']]);
+}
+{
+  const prev = mk([[1, 3532, 70_000_000_000, 1, false]]);
+  check('a troll ask at 70x the normal price is rejected',
+    only(diff(prev, mk([]), NOW, { ref: REF }), 'reject').map((e) => [e.p, e.s]), [[70_000_000_000, 'a']]);
+}
+{
+  const prev = mk([[1, 15614, 159_800, 150, false], [9, 15614, 163_500, 29, false]]);
+  const now  = mk([[9, 15614, 163_500, 29, false]]);
+  const ev = diff(prev, now, NOW, { ref: REF });
+  check('an order near its normal price is still a fill',
+    [only(ev, 'reject').length, only(ev, 'fill').map((f) => [f.p, f.r])], [0, [[159_800, 'front']]]);
+  check('...carrying its order id, so the worker can settle it next tick',
+    only(ev, 'fill')[0].id, 1);
+  check('...and the band edges come from the caller when given',
+    only(diff(prev, now, NOW, { ref: REF, lo: 0.999, hi: 2 }), 'reject').length, 1);
+}
+{
+  const prev = mk([[1, 28699, 0.01, 90, true]]);
+  check('a type with no reference price is never rejected',
+    [only(diff(prev, mk([]), NOW, { ref: REF }), 'reject').length, only(diff(prev, mk([]), NOW, { ref: REF }), 'fill').length], [0, 1]);
+}
+
+// ---- crossing edits: the trade is counted once, on the resting side
+// Seen: 39,718,435 Compressed Scordite at 10.10, once as the bid's exact fill
+// and again as the edited ask's amb fill.
+{
+  const prev = mk([[2, 15614, 163_500, 29, false], [5, 15614, 150_000, 100, true]]);
+  const now  = mk([[2, 15614, 150_000, 19, false], [5, 15614, 150_000,  90, true]]);
+  const ev = diff(prev, now, NOW);
+  check('an ask edited down onto the bid is a cross, not a second fill',
+    [only(ev, 'cross'), only(ev, 'fill').map((f) => [f.p, f.q, f.s, f.c])],
+    [[{ k: 'cross', i: 15614, p: 150_000, q: 10, s: 'a' }], [[150_000, 10, 'b', 'exact']]]);
+}
+{
+  const prev = mk([[2, 15614, 163_500, 29, false], [5, 15614, 150_000, 100, true]]);
+  const now  = mk([[2, 15614, 163_500, 29, false], [5, 15614, 163_500,  90, true]]);
+  check('a bid edited up onto the ask is a cross too',
+    only(diff(prev, now, NOW), 'cross').map((e) => [e.p, e.q, e.s]), [[163_500, 10, 'b']]);
+}
+{
+  const prev = mk([[2, 15614, 163_500, 29, false], [5, 15614, 150_000, 100, true]]);
+  const now  = mk([[2, 15614, 155_000, 19, false], [5, 15614, 150_000, 100, true]]);
+  const ev = diff(prev, now, NOW);
+  check('a reprice that stops short of the other side stays an amb fill',
+    [only(ev, 'cross').length, only(ev, 'fill').map((f) => [f.q, f.r])], [0, [[10, 'amb']]]);
+}
+
+// ---- historyRef: the fallback price for a type CCP does not price
+{
+  const row = (date, average, volume) => ({ date, average, volume, highest: average, lowest: average, order_count: 1 });
+  check('history price is the median trading day',
+    historyRef([row('2026-11-01', 100, 1), row('2026-11-02', 200, 3), row('2026-11-03', 300, 1)]), 200);
+  check('...so one day of dumping millions into a penny bid does not drag it to nothing',
+    historyRef([row('2026-11-01', 1e6, 1), row('2026-11-02', 1e6, 2), row('2026-11-03', 0.01, 5_000_000),
+                row('2026-11-04', 1.1e6, 1), row('2026-11-05', 0.9e6, 1)]), 1e6);
+  check('...over the most recent trading days, whatever order ESI sends them in',
+    historyRef([row('2026-11-03', 300, 1), row('2026-10-01', 9_999, 50), row('2026-11-02', 100, 1)], 2), 200);
+  check('...skipping rows with no volume',
+    historyRef([row('2026-11-01', 100, 2), row('2026-11-02', 5_000, 0)]), 100);
+  check('...and a type that never traded has no price, not zero',
+    [historyRef([]), historyRef(null), historyRef([row('2026-11-01', 100, 0)])], [null, null, null]);
+}
+{
+  // diff takes anything with get(), which is how the worker layers the fallback
+  const ref = { get: (t) => (t === 99001 ? 1_000_000 : undefined) };
+  const prev = mk([[1, 99001, 0.01, 1_000_000, true], [2, 99002, 0.01, 50, true]]);
+  check('a layered reference rejects the priced type and leaves the unpriced one alone',
+    diff(prev, mk([]), NOW, { ref }).map((e) => [e.k, e.i]), [['reject', 99001], ['fill', 99002]]);
+}
+
+// ---- settle: a held fill whose order is back on the next book never happened
+{
+  const pending = [{ id: 1, q: 6 }, { id: 2, q: 29 }];
+  const book = mk([[2, 15614, 163_500, 29, false]]);
+  const { confirmed, phantom } = settle(pending, book);
+  check('settle keeps the order that stayed gone and drops the one that came back',
+    [confirmed.map((f) => f.id), phantom.map((f) => f.id)], [[1], [2]]);
 }
 
 console.log(fail ? `\n${fail} check(s) failed` : '\nall checks passed');

@@ -48,11 +48,37 @@ let book = [ord(1, 15614, 159900, 664, false), ord(2, 15614, 163500, 29, false),
 
 let stamp = 0;
 const lm = () => `Mon, 15 Sep 2026 22:${String(stamp).padStart(2, '0')}:00 GMT`;
-let esiHits = 0;
+let esiHits = 0, pricesHits = 0;
+const histHits = new Map();   // type -> history requests
+// Region history for two types CCP does not price: one that trades around 1M
+// ISK, one that has never traded.
+const history = { 99001: [{ date: '2026-09-14', average: 1_000_000, volume: 12, highest: 1_100_000, lowest: 900_000, order_count: 5 }],
+                  99002: [] };
+const historyDown = new Set([99003]);   // answers 500: ESI having a bad minute for one type
+let failPage = null;   // a page number to answer 404, to make a book with a hole
+// CCP's reference prices. Standup Gram I is here so a pulled penny bid has
+// something to be judged against.
+const prices = [{ type_id: 15614, average_price: 160000 }, { type_id: 28699, average_price: 92000 },
+                { type_id: 47036, average_price: 8_700_000 }];
 
 const esi = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  // Counted apart: the request-count checks below are about order pages.
+  if (u.pathname.endsWith('/markets/prices/')) {
+    pricesHits++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(prices));
+  }
+  if (u.pathname.endsWith('/history/')) {
+    const t = Number(u.searchParams.get('type_id'));
+    histHits.set(t, (histHits.get(t) || 0) + 1);
+    if (historyDown.has(t)) { res.writeHead(500); return res.end('{}'); }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(history[t] || []));
+  }
   esiHits++;
-  const page = Number(new URL(req.url, 'http://x').searchParams.get('page') || 1);
+  const page = Number(u.searchParams.get('page') || 1);
+  if (failPage && page === failPage) { res.writeHead(404); return res.end('{}'); }
   res.writeHead(200, {
     'Content-Type': 'application/json', 'x-pages': String(book.length),   // 1 order per page
     'last-modified': lm(),
@@ -214,10 +240,150 @@ esi.listen(0, async () => {
     check('...and counts depth against free space, since it no longer plateaus',
       disk.note.includes('nothing is pruned'), true);
 
-    // ---- a state file from before `gen` existed must still load
+    // ---- reference prices: fetched once and kept on the volume
+    check('reference prices load once, not every tick', [pricesHits, (await status(port)).refPrices], [1, 3]);
+    check('...and are kept on the volume for a restart', fs.existsSync(path.join(ROOT, 'prices.json')), true);
+
+    const fillsFile = path.join(ROOT, 'fills', `${DAY}.ndjson`);
+    const fillLines = () => (fs.existsSync(fillsFile) ? fs.readFileSync(fillsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+    const nextTick = async () => {
+      const t = (await status(port)).ticks;
+      return waitFor(async () => { const s = await status(port); return s.ticks > t ? s : null; });
+    };
+
+    // ---- a vanished front order is held a tick, then written with its own time
+    // Order 1 (the best ask, 6 @ 159,600) vanishes with order 2 still behind it.
+    let before = fillLines().length;
+    book = [ord(2, 15614, 163500, 29, false), ord(3, 28699, 92700, 90, true)];
+    stamp = 16;
+    st = await nextTick();
+    const seenAt = st.lastTick;
+    check('a vanished front order is held, not written yet', [st.heldLastTick, fillLines().length - before], [1, 0]);
+    // Zip the day the way maintain() does once it closes: a fill held over
+    // midnight (or over an outage) is confirmed into a day that is already .gz.
+    const gzFile = fillsFile + '.gz';
+    fs.writeFileSync(gzFile, zlib.gzipSync(fs.readFileSync(fillsFile)));
+    fs.unlinkSync(fillsFile);
+    stamp = 17;   // same book, new generation: order 1 is still gone
+    st = await nextTick();
+    check('...and a confirmed fill for a zipped day goes into the .gz, not a live file beside it',
+      fs.existsSync(fillsFile), false);
+    fs.writeFileSync(fillsFile, zlib.gunzipSync(fs.readFileSync(gzFile)));
+    fs.unlinkSync(gzFile);
+    const held = fillLines().slice(before);
+    check('...and written once the next book confirms it is gone',
+      held.map((f) => [f.p, f.q, f.s, f.r]), [[159600, 6, 'a', 'front']]);
+    check('...stamped with the tick it vanished in, not the one that confirmed it', held[0]?.t, seenAt);
+
+    // ---- a phantom: the order "vanishes" and is back next tick
+    // That is what a book with a missing page looks like when ESI does not
+    // even report the page as failed (2026-11-05 22:19).
+    before = fillLines().length;
+    book = [ord(3, 28699, 92700, 90, true)];
+    stamp = 18;
+    st = await nextTick();
+    check('an order missing from one book is held like any other', st.heldLastTick, 1);
+    book = [ord(2, 15614, 163500, 29, false), ord(3, 28699, 92700, 90, true)];
+    stamp = 19;
+    st = await nextTick();
+    check('...and dropped when the next book has it again', [st.phantomLastTick, fillLines().length - before], [1, 0]);
+
+    // ---- a pulled penny bid is not a trade
+    book = [ord(2, 15614, 163500, 29, false), ord(3, 28699, 92700, 90, true), ord(4, 47036, 0.01, 5_400_000, true)];
+    stamp = 20;
+    await nextTick();
+    before = fillLines().length;
+    book = [ord(2, 15614, 163500, 29, false), ord(3, 28699, 92700, 90, true)];
+    stamp = 21;
+    st = await nextTick();
+    check('a pulled 0.01 ISK bid for 5.4M units is rejected, not held', [st.rejectedLastTick, st.heldLastTick], [1, 0]);
+    stamp = 22;
+    await nextTick();
+    check('...and never reaches the tape', fillLines().length - before, 0);
+
+    // ---- an order edited through the other side is counted once
+    book = [ord(2, 15614, 163500, 29, false), ord(3, 28699, 92700, 90, true), ord(5, 15614, 150000, 100, true)];
+    stamp = 23;
+    await nextTick();
+    before = fillLines().length;
+    // the ask is edited down onto the 150,000 bid and trades 10 into it
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 90, true), ord(5, 15614, 150000, 90, true)];
+    stamp = 24;
+    st = await nextTick();
+    check('a crossing edit books the trade once, as the resting bid',
+      [st.crossesLastTick, fillLines().slice(before).map((f) => [f.p, f.q, f.s, f.c])], [1, [[150000, 10, 'b', 'exact']]]);
+
+    // ---- a book with a hole is skipped, and nothing is lost
+    before = fillLines().length;
+    const depthBefore = countLines(depthFile), ticksBefore = st.ticks;
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true), ord(5, 15614, 150000, 90, true)];
+    failPage = 2;   // page 2 is order 3, the one that just traded
+    stamp = 25;
+    st = await waitFor(async () => { const s = await status(port); return s.partialSkips >= 1 ? s : null; });
+    check('a book with a missing page is skipped, not diffed',
+      [st.ticks, fillLines().length - before, countLines(depthFile) - depthBefore], [ticksBefore, 0, 0]);
+    check('...and says so', logs.includes('PARTIAL BOOK'), true);
+    failPage = null;
+    st = await nextTick();
+    check('...and the next complete book still catches the trade made meanwhile',
+      fillLines().slice(before).map((f) => [f.i, f.q, f.c]), [[28699, 10, 'exact']]);
+
+    // ---- a type CCP does not price is judged against its own region history
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true), ord(5, 15614, 150000, 90, true),
+            ord(7, 99001, 1_000_000, 3, false), ord(8, 99001, 0.01, 1_000_000, true), ord(9, 99002, 5, 10, true),
+            ord(10, 99003, 50, 5, false)];
+    stamp = 26;
+    await nextTick();
+    st = await waitFor(async () => { const s = await status(port); return s.historyRefs >= 1 ? s : null; });
+    check('history is fetched for the unpriced types on the book, and only those',
+      [...histHits.keys()].sort(), [99001, 99002, 99003]);
+    check('...a type with no trades on record counts as unpriced, and a failed one stays due',
+      [st.historyRefs, st.historyRefsDue], [1, 1]);
+    check('...a failed history fetch is logged and does not fail the tick',
+      [logs.includes('history prices: 2 fetched, 1 failed'), logs.includes('TICK FAILED')], [true, false]);
+    check('...and the fallback is kept on the volume', fs.existsSync(path.join(ROOT, 'history-prices.json')), true);
+    before = fillLines().length;
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true), ord(5, 15614, 150000, 90, true),
+            ord(7, 99001, 1_000_000, 3, false), ord(10, 99003, 50, 5, false)];   // the penny bid and the 99002 bid vanish
+    stamp = 27;
+    st = await nextTick();
+    check('a pulled penny bid on a type CCP does not price is rejected by its history price',
+      [st.rejectedLastTick, st.heldLastTick], [1, 1]);
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true), ord(5, 15614, 150000, 90, true)];
+    stamp = 28;
+    await nextTick();
+    check('...while a type with no price at all is judged as before',
+      fillLines().slice(before).map((f) => [f.i, f.q, f.r]), [[99002, 10, 'empty']]);
+    check('...and history is not fetched again inside a week, nor a failed type every tick',
+      [histHits.get(99001), histHits.get(99002), histHits.get(99003)], [1, 1, 1]);
+
+    // ---- a restart (every deploy is one) while a fill is held must not lose it
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true)];   // bid 5 gone
+    stamp = 29;
+    st = await nextTick();
+    const heldAt = st.lastTick;
+    check('the last bid vanishing is held', st.heldLastTick, 1);
+    await stop();
+    check('...and the held fill is in the state file on the volume',
+      JSON.parse(zlib.gunzipSync(fs.readFileSync(STATE_FILE)).toString('utf8')).pend?.length, 1);
+    before = fillLines().length;
+    port = await boot(esiPort);
+    st = await waitFor(async () => { const s = await status(port); return s.lastScan ? s : null; });
+    check('...and the history prices are reloaded from the volume, not refetched', st.historyRefs, 1);
+    stamp = 30;
+    st = await nextTick();
+    check('...and written after the restart, with the time it was seen',
+      fillLines().slice(before).map((f) => [f.p, f.q, f.s, f.r, f.t]), [[150000, 90, 'b', 'empty', heldAt]]);
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true), ord(6, 15614, 150000, 90, true)];
+    stamp = 31;
+    await nextTick();
+
+    // ---- a state file from before `gen` (and `pend`) existed must still load
+    // The live volume's state file has no `pend`: deploying this must not break the first tick.
     await stop();
     const old = JSON.parse(zlib.gunzipSync(fs.readFileSync(STATE_FILE)).toString('utf8'));
     delete old.gen;
+    delete old.pend;
     fs.writeFileSync(STATE_FILE, zlib.gzipSync(JSON.stringify(old)));
     hits = esiHits;
     port = await boot(esiPort);
@@ -225,6 +391,11 @@ esi.listen(0, async () => {
     check('a pre-existing state file with no generation still resumes',
       logs.includes('no stored generation'), true);
     check('...and falls back to scanning the whole book', esiHits - hits, 3);
+    book = [ord(2, 15614, 150000, 19, false), ord(3, 28699, 92700, 80, true)];
+    stamp = 32;
+    st = await nextTick();
+    check('...and with no held fills on file the next tick diffs and holds as normal',
+      [st.heldLastTick, logs.includes('TICK FAILED')], [1, false]);
   } finally {
     if (proc) proc.kill('SIGKILL');
     esi.close();

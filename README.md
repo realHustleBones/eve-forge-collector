@@ -127,6 +127,8 @@ order distinguishable from a hit one.
 | id gone, **nothing left on that side** | fill, by default | probable | `empty` |
 | id gone, behind the touch | cancel | — | — |
 | id gone, past `issued + duration` | expire | certain | — |
+| id gone at the front, priced outside 0.2–5× CCP's average | reject (no fill) | — | — |
+| price edited **through** the other side, volume fell | cross (no fill; the resting side's fill counts it) | — | — |
 
 Every fill carries `c: "exact" | "probable"`, and every probable one carries `r`
 saying **why**. That distinction is the whole ball game:
@@ -182,6 +184,75 @@ not matched — pairing on volume alone would be far too loose.
 
 This is the failure mode `r: "front"` could never protect against, which is
 worth remembering before trusting any single large inferred fill.
+
+### Four guards added after validating 79 days (2026-12-04)
+
+`tools/validate-tape.mjs` over 2026-09-16..12-03 put liquid items at 0.92–0.96
+of region volume, but found four ways the tape invents trades. Each now has a
+guard:
+
+- **Penny bids and troll asks.** A 0.01 ISK bid for 5,400,000 Standup Gram I is
+  often the only bid, so it sits "at the front", and pulling it booked 5.4M
+  units. A vanished order priced outside **0.2–5×** CCP's `/markets/prices/`
+  average is now a `reject`. The worker fetches that list (one request) every
+  12 h and keeps it in `prices.json`. Replayed on the archive, the band cuts
+  tape units above region volume from **8.1% to 2.1%** of value. Narrower bands
+  gain almost nothing (0.5–2× reaches 2.0%) and drop three times as many fills.
+  `REF_LO`/`REF_HI` override.
+
+  CCP's list leaves out about 3,300 types that reach the tape, and 0.6 points
+  of that 2.1% sat in them. For those types the worker falls back to the
+  type's own region history: the **median daily average over its last 30
+  trading days**. It fetches one request per type, only for types on the book,
+  at most 40 per tick within a 20 s budget, refreshes each weekly, and keeps
+  them in `history-prices.json`. A failed fetch keeps the old price and is
+  retried after an hour. After a fresh deploy it takes a few hours to cover
+  every type; `historyRefsDue` on `/status` counts down to 0.
+
+  With the fallback, **1.8%** is left. The replay used each type's median
+  over the whole period, including days after the one being judged; the
+  worker uses only the trailing 30 trading days. Of 1,185 fallback
+  rejections, 655 were at a price that did trade that day. That is about 4%
+  of their value, because the big rejections are at absurd prices.
+  - Why a median: one day of dumping millions of units into a penny bid would
+    drag a volume-weighted mean to nothing for a month. On the archive the
+    two scored the same.
+  - Why not the type's own exact fills: 2,600 of these types have history,
+    against 1,158 with any exact fill, and the costliest offenders had none.
+    Replayed, that variant rejected 9,500 fills and changed nothing.
+  - A type with no history at all is judged as before.
+  - `HISTORY_REFS_PER_TICK=0` turns the fallback off.
+- **A book missing orders.** On 2026-11-05 22:19, after a two-hour outage,
+  3.8T ISK of "fills" landed in one tick; their orders were back at 22:21.
+  Vanished-order fills (`front`, `empty`) are now **held one tick** and settled
+  against the next complete book. Any whose `order_id` is back never left and
+  is dropped as a phantom. Ids are never reused, so this cannot drop a real
+  fill. Confirmed fills keep the time they were seen, and land in that day's
+  `.gz` if the day was already zipped. Exact and `amb` fills are certain and go
+  out at once.
+- **Failed pages.** `snapshot()` used to diff a book with up to 5% of pages
+  missing. Every order on those pages "vanished". Failed pages now get one more
+  try. If any still fail, the book comes back `partial`. The worker skips that
+  tick without moving its baseline, and the next complete book catches whatever
+  traded meanwhile. This was never seen in the logs; it was found by reading
+  the code.
+- **Crossing edits.** Editing an ask down through the best bid trades
+  immediately, with the edited order as the aggressor. The bid's exact fill
+  already counts that trade, so the ask's `amb` fill counted it twice (seen on
+  39.7M Compressed Scordite). An `amb` whose new price crosses the previous
+  opposite touch is now a `cross`. Matched on size, that is under 1% of `amb`
+  value.
+
+What these do not fix: a crossing edit that fills the aggressor completely
+vanishes, so it still reads as a `front` fill on top of the resting side's.
+Inferred fills are still 20% of fills by count, and the buy/sell split has not
+been validated. `/status` reports `heldLastTick`, `phantomLastTick`,
+`phantomToday`, `rejectedLastTick`, `crossesLastTick`, `partialSkips`,
+`refPrices`, `historyRefs` and `historyRefsDue`.
+
+ESI's daily `lowest`/`highest` cannot score a single fill: they are trimmed.
+On 2026-11-20 Tritanium traded at 4.17 in Jita when ESI's high said 4.12. Only
+the volume test (tape units against region units) proves a fill false.
 
 Two things bound the accuracy and no amount of engineering fixes them: ESI caches
 the book ~5 minutes, so anything that opens and closes inside one interval is
@@ -247,7 +318,10 @@ data/YYYY-MM/YYYY-MM-DD.csv(.gz)   top of book, every item, forever
 depth/YYYY-MM-DD.ndjson(.gz)       25 ladder levels a side, forever
 fills/YYYY-MM-DD.ndjson(.gz)       the inferred tape, forever
 state/book.json.gz                 last snapshot + generation stamp, so a
-                                   restart resumes without re-reading the book
+                                   restart resumes without re-reading the book,
+                                   plus fills held for confirmation
+prices.json                        CCP's average price per type (reject test)
+history-prices.json                region-history price for types CCP leaves out
 universe.json                      which types get depth and tape
 ```
 
@@ -325,7 +399,7 @@ Fills and top of book are never pruned, so they stay readable from the worker.
 npm test
 ```
 
-183 checks across eight suites, all against a fake in-process ESI — no network.
+226 checks across eight suites, all against a fake in-process ESI — no network.
 Pagination via `x-pages`, best-bid/ask reduction, the Jita filter, ladder merging
 and the level cap, delta encoding, retention and gzip, and the full fill-inference
 table including a reconstruction of a real 868-unit sweep.
@@ -341,7 +415,16 @@ boots the **real worker** against a fake ESI that serves one order per page — 
 "probed a page" and "read the whole book" are different request counts — and
 drives it through cold start, an unchanged generation, a generation that moved,
 a restart that resumes from the volume and reuses the stored generation without
-restating every ladder, and a state file written before `gen` existed.
+restating every ladder, and a state file written before `gen` or `pend` existed.
+It also runs the four tape guards end to end:
+- a vanished fill held, then written with its own time (into an already-zipped
+  day);
+- a held fill that survives a restart;
+- a phantom dropped;
+- a pulled penny bid rejected, including on a type CCP does not price, judged by
+  its own history (fetched once, only for unpriced types);
+- a crossing edit counted once;
+- a book with a 404 page skipped, without losing the trade made meanwhile.
 
 ## Seeded history
 
